@@ -35,7 +35,8 @@ pub struct VersionedObject {
 ///   writers unless the backend explicitly provides them.
 /// - `put_if_absent`/`put_if_match` are the CAS primitives. A `success=true`
 ///   return means the server committed the write atomically.
-/// - `list` returns keys in lexicographic order. `after` is exclusive.
+/// - `list` and `list_page` return keys in lexicographic order. `after` is
+///   exclusive.
 ///
 /// ## Async-ness
 ///
@@ -66,6 +67,27 @@ pub trait StorageBackend: Send + Sync {
     /// `after`: if `Some(key)`, only returns keys lexicographically greater
     /// than `key` (exclusive). Used for pagination.
     async fn list(&self, prefix: &str, after: Option<&str>) -> Result<Vec<String>>;
+
+    /// List at most `limit` object keys with a given prefix.
+    ///
+    /// `after` has the same exclusive semantics as [`Self::list`]. A zero
+    /// limit returns an empty page without calling the backend. The default
+    /// keeps existing backends compatible by calling `list` once and
+    /// truncating its result. Backends with native bounded listing should
+    /// override this method.
+    async fn list_page(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut keys = self.list(prefix, after).await?;
+        keys.truncate(limit);
+        Ok(keys)
+    }
 
     /// Check whether an object exists. Cheaper than a full `get` for
     /// backends that support HEAD requests.

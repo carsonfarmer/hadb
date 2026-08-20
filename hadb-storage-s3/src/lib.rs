@@ -351,6 +351,41 @@ impl StorageBackend for S3Storage {
         Ok(keys)
     }
 
+    async fn list_page(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let full_prefix = self.full_key(prefix);
+        let full_after = after.map(|key| self.full_key(key));
+        let request_limit = limit.min(1000);
+        let mut request = self
+            .client
+            .list_objects_v2()
+            .bucket(&self.bucket)
+            .prefix(&full_prefix)
+            .max_keys(request_limit as i32);
+        if let Some(after) = full_after {
+            request = request.start_after(after);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|error| anyhow!("S3 LIST {full_prefix} failed: {error}"))?;
+        Ok(response
+            .contents()
+            .iter()
+            .filter_map(|object| object.key())
+            .take(request_limit)
+            .map(|key| self.unprefix(key).to_string())
+            .collect())
+    }
+
     async fn exists(&self, key: &str) -> Result<bool> {
         let full = self.full_key(key);
         match self
@@ -560,7 +595,11 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    use aws_sdk_s3::operation::{get_object::GetObjectOutput, put_object::PutObjectOutput};
+    use aws_sdk_s3::operation::{
+        get_object::GetObjectOutput, list_objects_v2::ListObjectsV2Output,
+        put_object::PutObjectOutput,
+    };
+    use aws_sdk_s3::types::Object;
     use aws_smithy_mocks::{mock, mock_client};
     use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
     use aws_smithy_runtime_api::http::StatusCode;
@@ -642,6 +681,64 @@ mod tests {
             StatusCode::try_from(status).unwrap(),
             SdkBody::from(format!("<Error><Code>{code}</Code></Error>")),
         )
+    }
+
+    fn list_output(keys: impl IntoIterator<Item = String>) -> ListObjectsV2Output {
+        let mut output = ListObjectsV2Output::builder()
+            .is_truncated(true)
+            .next_continuation_token("must-not-be-followed");
+        for key in keys {
+            output = output.contents(Object::builder().key(key).build());
+        }
+        output.build()
+    }
+
+    #[tokio::test]
+    async fn bounded_list_uses_exclusive_after_and_one_request() {
+        let page = mock!(aws_sdk_s3::Client::list_objects_v2)
+            .match_requests(|input| {
+                input.bucket() == Some("bucket")
+                    && input.prefix() == Some("scope/pages/")
+                    && input.start_after() == Some("scope/pages/002")
+                    && input.max_keys() == Some(2)
+                    && input.continuation_token().is_none()
+            })
+            .then_output(|| {
+                list_output(["scope/pages/003".to_string(), "scope/pages/004".to_string()])
+            });
+        let client = mock_client!(aws_sdk_s3, &[&page]);
+        let store = S3Storage::new(client, "bucket").with_prefix("scope");
+
+        let keys = store
+            .list_page("pages/", Some("pages/002"), 2)
+            .await
+            .unwrap();
+
+        assert_eq!(keys, ["pages/003", "pages/004"]);
+        assert_eq!(page.num_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn bounded_list_caps_s3_limit_and_result_at_one_thousand() {
+        let page = mock!(aws_sdk_s3::Client::list_objects_v2)
+            .match_requests(|input| input.max_keys() == Some(1000))
+            .then_output(|| list_output((0..1001).map(|index| format!("pages/{index:04}"))));
+        let client = mock_client!(aws_sdk_s3, &[&page]);
+        let store = S3Storage::new(client, "bucket");
+
+        let keys = store.list_page("pages/", None, usize::MAX).await.unwrap();
+
+        assert_eq!(keys.len(), 1000);
+        assert_eq!(keys.first().map(String::as_str), Some("pages/0000"));
+        assert_eq!(keys.last().map(String::as_str), Some("pages/0999"));
+        assert_eq!(page.num_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn zero_bounded_list_returns_without_an_s3_request() {
+        let store = S3Storage::new(dummy_client(), "bucket");
+
+        assert!(store.list_page("pages/", None, 0).await.unwrap().is_empty());
     }
 
     #[tokio::test]
