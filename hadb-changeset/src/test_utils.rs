@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use async_trait::async_trait;
-use hadb_storage::{CasResult, StorageBackend};
+use hadb_storage::{CasResult, StorageBackend, VersionedObject};
 use tokio::sync::Mutex;
 
 /// In-memory `StorageBackend` for hadb-changeset tests.
@@ -45,6 +45,10 @@ impl Default for InMemoryObjectStore {
 impl StorageBackend for InMemoryObjectStore {
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
         Ok(self.objects.lock().await.get(key).cloned())
+    }
+
+    async fn get_versioned(&self, _key: &str) -> Result<Option<VersionedObject>> {
+        Err(anyhow!("test object store has no versioned-read contract"))
     }
 
     async fn put(&self, key: &str, data: &[u8]) -> Result<()> {

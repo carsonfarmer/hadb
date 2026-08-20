@@ -6,15 +6,15 @@
 //! # CAS
 //!
 //! `put_if_absent` uses `If-None-Match: *`; `put_if_match` uses `If-Match: <etag>`.
-//! A 412 Precondition Failed is reported as `CasResult { success: false, etag: None }`.
-//! Note: some S3-compatible backends (Tigris under concurrency) may accept both
-//! conflicting writes. Callers that need strict CAS should verify with a read.
+//! Provider-confirmed 409 and 412 responses are reported as CAS conflicts.
+//! Unsupported conditions and ambiguous failures fail closed.
+//! Strict CAS is disabled until the operator selects [`StrictCas::AwsS3`].
 //!
 //! # Retries
 //!
 //! GET / PUT / DELETE / LIST retry transient errors with exponential backoff
-//! (default 3 attempts, 100ms → 200ms → 400ms). Conditional writes do NOT
-//! retry on 412 (that's a CAS signal, not a transient failure).
+//! (default 3 attempts, 100ms → 200ms → 400ms). Conditional writes make
+//! one SDK attempt so an ambiguous result cannot become a false conflict.
 //!
 //! # Metrics
 //!
@@ -35,11 +35,12 @@ use std::time::Duration;
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use aws_sdk_s3::{primitives::ByteStream, Client};
+use aws_smithy_types::retry::RetryConfig;
 
-use hadb_storage::{CasResult, StorageBackend};
+use hadb_storage::{CasResult, StorageBackend, VersionedObject};
 
 mod error;
-use error::{is_not_found, is_precondition_failed};
+use error::{is_conditional_conflict, is_not_found};
 
 fn validate_exact_range_len(full: &str, range: &str, actual: usize, expected: u32) -> Result<()> {
     if actual != expected as usize {
@@ -53,6 +54,14 @@ fn validate_exact_range_len(full: &str, range: &str, actual: usize, expected: u3
 /// Default maximum retry attempts for transient errors.
 pub const DEFAULT_MAX_RETRIES: u32 = 3;
 
+/// A provider whose strict conditional-write semantics the operator asserts.
+///
+/// Selection does not inspect the endpoint. Use `AwsS3` only for AWS S3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StrictCas {
+    AwsS3,
+}
+
 /// S3-compatible storage backend.
 ///
 /// Construct with an `aws_sdk_s3::Client` or convenience constructor
@@ -64,6 +73,7 @@ pub struct S3Storage {
     bucket: String,
     prefix: String,
     max_retries: u32,
+    strict_cas: Option<StrictCas>,
     fetch_count: Arc<AtomicU64>,
     fetch_bytes: Arc<AtomicU64>,
     put_count: Arc<AtomicU64>,
@@ -78,6 +88,7 @@ impl S3Storage {
             bucket: bucket.into(),
             prefix: String::new(),
             max_retries: DEFAULT_MAX_RETRIES,
+            strict_cas: None,
             fetch_count: Arc::new(AtomicU64::new(0)),
             fetch_bytes: Arc::new(AtomicU64::new(0)),
             put_count: Arc::new(AtomicU64::new(0)),
@@ -86,7 +97,7 @@ impl S3Storage {
     }
 
     /// Construct from environment (AWS_* env vars) with an optional custom
-    /// endpoint URL (Tigris, MinIO, etc.).
+    /// endpoint URL (Tigris, MinIO, etc.). This never enables strict CAS.
     pub async fn from_env(bucket: impl Into<String>, endpoint: Option<&str>) -> Result<Self> {
         let base = aws_config::from_env().load().await;
         let mut s3_config = aws_sdk_s3::config::Builder::from(&base);
@@ -111,6 +122,12 @@ impl S3Storage {
     /// Override the default retry count.
     pub fn with_max_retries(mut self, n: u32) -> Self {
         self.max_retries = n;
+        self
+    }
+
+    /// Enable strict CAS after the operator has verified the provider.
+    pub fn with_strict_cas(mut self, provider: StrictCas) -> Self {
+        self.strict_cas = Some(provider);
         self
     }
 
@@ -171,11 +188,17 @@ impl S3Storage {
         let ms = base_ms.saturating_mul(1u64 << attempt.min(8));
         tokio::time::sleep(Duration::from_millis(ms)).await;
     }
-}
 
-#[async_trait]
-impl StorageBackend for S3Storage {
-    async fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
+    fn require_strict_cas(&self) -> Result<()> {
+        match self.strict_cas {
+            Some(StrictCas::AwsS3) => Ok(()),
+            None => Err(anyhow!(
+                "strict CAS is disabled; verify AWS S3 and select StrictCas::AwsS3"
+            )),
+        }
+    }
+
+    async fn read_object(&self, key: &str) -> Result<Option<(Vec<u8>, Option<String>)>> {
         let full = self.full_key(key);
         let mut attempt = 0u32;
         loop {
@@ -188,11 +211,12 @@ impl StorageBackend for S3Storage {
                 .await
             {
                 Ok(resp) => {
+                    let version = resp.e_tag().map(str::to_owned);
                     let bytes = resp.body.collect().await?.into_bytes().to_vec();
                     self.fetch_count.fetch_add(1, Ordering::Relaxed);
                     self.fetch_bytes
                         .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                    return Ok(Some(bytes));
+                    return Ok(Some((bytes, version)));
                 }
                 Err(e) if is_not_found(&e) => return Ok(None),
                 Err(e) => {
@@ -207,6 +231,22 @@ impl StorageBackend for S3Storage {
                 }
             }
         }
+    }
+}
+
+#[async_trait]
+impl StorageBackend for S3Storage {
+    async fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self.read_object(key).await?.map(|(bytes, _)| bytes))
+    }
+
+    async fn get_versioned(&self, key: &str) -> Result<Option<VersionedObject>> {
+        self.require_strict_cas()?;
+        let Some((bytes, version)) = self.read_object(key).await? else {
+            return Ok(None);
+        };
+        let version = version.ok_or_else(|| anyhow!("S3 GET {key} returned no ETag"))?;
+        Ok(Some(VersionedObject { bytes, version }))
     }
 
     async fn put(&self, key: &str, data: &[u8]) -> Result<()> {
@@ -328,145 +368,78 @@ impl StorageBackend for S3Storage {
     }
 
     async fn put_if_absent(&self, key: &str, data: &[u8]) -> Result<CasResult> {
+        self.require_strict_cas()?;
         let full = self.full_key(key);
         let len = data.len() as u64;
-        let mut attempt = 0u32;
-        loop {
-            let body = ByteStream::from(data.to_vec());
-            match self
-                .client
-                .put_object()
-                .bucket(&self.bucket)
-                .key(&full)
-                .body(body)
-                .if_none_match("*")
-                .send()
-                .await
-            {
-                Ok(resp) => {
-                    self.put_count.fetch_add(1, Ordering::Relaxed);
-                    self.put_bytes.fetch_add(len, Ordering::Relaxed);
-                    return Ok(CasResult {
-                        success: true,
-                        etag: resp.e_tag().map(|s| s.to_string()),
-                    });
-                }
-                Err(e) if is_precondition_failed(&e) => {
-                    return Ok(CasResult {
-                        success: false,
-                        etag: None,
-                    })
-                }
-                Err(e) if attempt == 0 => {
-                    tracing::debug!(
-                        "S3 PUT-if-absent {full} failed with {e}; trying HEAD+PUT fallback for S3-compatible stores"
-                    );
-                    match self
-                        .client
-                        .head_object()
-                        .bucket(&self.bucket)
-                        .key(&full)
-                        .send()
-                        .await
-                    {
-                        Ok(_) => {
-                            return Ok(CasResult {
-                                success: false,
-                                etag: None,
-                            });
-                        }
-                        Err(head_err) if is_not_found(&head_err) => {
-                            let body = ByteStream::from(data.to_vec());
-                            match self
-                                .client
-                                .put_object()
-                                .bucket(&self.bucket)
-                                .key(&full)
-                                .body(body)
-                                .send()
-                                .await
-                            {
-                                Ok(resp) => {
-                                    self.put_count.fetch_add(1, Ordering::Relaxed);
-                                    self.put_bytes.fetch_add(len, Ordering::Relaxed);
-                                    return Ok(CasResult {
-                                        success: true,
-                                        etag: resp.e_tag().map(|s| s.to_string()),
-                                    });
-                                }
-                                Err(put_err) => {
-                                    return Err(anyhow!(
-                                        "S3 PUT-if-absent {full} fallback PUT failed: {put_err}"
-                                    ));
-                                }
-                            }
-                        }
-                        Err(head_err) => {
-                            return Err(anyhow!(
-                                "S3 PUT-if-absent {full} fallback HEAD failed: {head_err}"
-                            ));
-                        }
-                    }
-                }
-                Err(e) => {
-                    attempt += 1;
-                    if attempt >= self.max_retries {
-                        return Err(anyhow!(
-                            "S3 PUT-if-absent {full} failed after {attempt} attempts: {e}"
-                        ));
-                    }
-                    tracing::debug!(
-                        "S3 PUT-if-absent {full} attempt {attempt} failed: {e}; retrying"
-                    );
-                    self.backoff(attempt).await;
-                }
+        let result = self
+            .client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(&full)
+            .body(ByteStream::from(data.to_vec()))
+            .if_none_match("*")
+            .customize()
+            .config_override(
+                aws_sdk_s3::config::Builder::new().retry_config(RetryConfig::disabled()),
+            )
+            .send()
+            .await;
+        match result {
+            Ok(resp) => {
+                self.put_count.fetch_add(1, Ordering::Relaxed);
+                self.put_bytes.fetch_add(len, Ordering::Relaxed);
+                let etag = resp
+                    .e_tag()
+                    .map(str::to_owned)
+                    .ok_or_else(|| anyhow!("S3 PUT-if-absent {full} returned no ETag"))?;
+                Ok(CasResult {
+                    success: true,
+                    etag: Some(etag),
+                })
             }
+            Err(e) if is_conditional_conflict(&e) => Ok(CasResult {
+                success: false,
+                etag: None,
+            }),
+            Err(e) => Err(anyhow!("S3 PUT-if-absent {full} failed: {e}")),
         }
     }
 
     async fn put_if_match(&self, key: &str, data: &[u8], etag: &str) -> Result<CasResult> {
+        self.require_strict_cas()?;
         let full = self.full_key(key);
         let len = data.len() as u64;
-        let mut attempt = 0u32;
-        loop {
-            let body = ByteStream::from(data.to_vec());
-            match self
-                .client
-                .put_object()
-                .bucket(&self.bucket)
-                .key(&full)
-                .body(body)
-                .if_match(etag)
-                .send()
-                .await
-            {
-                Ok(resp) => {
-                    self.put_count.fetch_add(1, Ordering::Relaxed);
-                    self.put_bytes.fetch_add(len, Ordering::Relaxed);
-                    return Ok(CasResult {
-                        success: true,
-                        etag: resp.e_tag().map(|s| s.to_string()),
-                    });
-                }
-                Err(e) if is_precondition_failed(&e) => {
-                    return Ok(CasResult {
-                        success: false,
-                        etag: None,
-                    })
-                }
-                Err(e) => {
-                    attempt += 1;
-                    if attempt >= self.max_retries {
-                        return Err(anyhow!(
-                            "S3 PUT-if-match {full} failed after {attempt} attempts: {e}"
-                        ));
-                    }
-                    tracing::debug!(
-                        "S3 PUT-if-match {full} attempt {attempt} failed: {e}; retrying"
-                    );
-                    self.backoff(attempt).await;
-                }
+        let result = self
+            .client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(&full)
+            .body(ByteStream::from(data.to_vec()))
+            .if_match(etag)
+            .customize()
+            .config_override(
+                aws_sdk_s3::config::Builder::new().retry_config(RetryConfig::disabled()),
+            )
+            .send()
+            .await;
+        match result {
+            Ok(resp) => {
+                self.put_count.fetch_add(1, Ordering::Relaxed);
+                self.put_bytes.fetch_add(len, Ordering::Relaxed);
+                let etag = resp
+                    .e_tag()
+                    .map(str::to_owned)
+                    .ok_or_else(|| anyhow!("S3 PUT-if-match {full} returned no ETag"))?;
+                Ok(CasResult {
+                    success: true,
+                    etag: Some(etag),
+                })
             }
+            Err(e) if is_conditional_conflict(&e) => Ok(CasResult {
+                success: false,
+                etag: None,
+            }),
+            Err(e) => Err(anyhow!("S3 PUT-if-match {full} failed: {e}")),
         }
     }
 
@@ -587,6 +560,12 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    use aws_sdk_s3::operation::{get_object::GetObjectOutput, put_object::PutObjectOutput};
+    use aws_smithy_mocks::{mock, mock_client};
+    use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
+    use aws_smithy_runtime_api::http::StatusCode;
+    use aws_smithy_types::body::SdkBody;
+
     // Construct without contacting S3 (validates plumbing).
     fn dummy_client() -> Client {
         let conf = aws_sdk_s3::Config::builder()
@@ -605,6 +584,7 @@ mod tests {
         assert_eq!(s.bucket(), "b");
         assert_eq!(s.prefix(), "");
         assert_eq!(s.max_retries, DEFAULT_MAX_RETRIES);
+        assert_eq!(s.strict_cas, None);
         assert_eq!(s.backend_name(), "s3");
     }
 
@@ -655,6 +635,223 @@ mod tests {
         assert!(validate_exact_range_len("k", "bytes=0-3", 4, 4).is_ok());
         assert!(validate_exact_range_len("k", "bytes=0-3", 2, 4).is_err());
         assert!(validate_exact_range_len("k", "bytes=0-3", 6, 4).is_err());
+    }
+
+    fn error_response(status: u16, code: &str) -> HttpResponse {
+        HttpResponse::new(
+            StatusCode::try_from(status).unwrap(),
+            SdkBody::from(format!("<Error><Code>{code}</Code></Error>")),
+        )
+    }
+
+    #[tokio::test]
+    async fn versioned_read_and_cas_preserve_provider_versions() {
+        let read = mock!(aws_sdk_s3::Client::get_object)
+            .match_requests(|input| input.key() == Some("object"))
+            .then_output(|| {
+                GetObjectOutput::builder()
+                    .body(ByteStream::from_static(b"v1"))
+                    .e_tag("\"version-1\"")
+                    .build()
+            });
+        let update = mock!(aws_sdk_s3::Client::put_object)
+            .match_requests(|input| {
+                input.key() == Some("object") && input.if_match() == Some("\"version-1\"")
+            })
+            .then_output(|| PutObjectOutput::builder().e_tag("\"version-2\"").build());
+        let stale = mock!(aws_sdk_s3::Client::put_object)
+            .match_requests(|input| {
+                input.key() == Some("object") && input.if_match() == Some("\"stale\"")
+            })
+            .then_http_response(|| error_response(412, "PreconditionFailed"));
+        let client = mock_client!(aws_sdk_s3, &[&read, &update, &stale]);
+        let disabled = S3Storage::new(client.clone(), "bucket");
+        let error = disabled.get_versioned("object").await.unwrap_err();
+        assert!(error.to_string().contains("strict CAS is disabled"));
+        let error = disabled.put_if_absent("object", b"v1").await.unwrap_err();
+        assert!(error.to_string().contains("strict CAS is disabled"));
+        let error = disabled
+            .put_if_match("object", b"v1", "\"version-1\"")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("strict CAS is disabled"));
+        assert_eq!(read.num_calls(), 0);
+        let store = S3Storage::new(client, "bucket").with_strict_cas(StrictCas::AwsS3);
+
+        let object = store.get_versioned("object").await.unwrap().unwrap();
+        assert_eq!(object.bytes, b"v1");
+        assert_eq!(object.version, "\"version-1\"");
+        let updated = store
+            .put_if_match("object", b"v2", &object.version)
+            .await
+            .unwrap();
+        assert_eq!(updated.etag.as_deref(), Some("\"version-2\""));
+        assert!(
+            !store
+                .put_if_match("object", b"v3", "\"stale\"")
+                .await
+                .unwrap()
+                .success
+        );
+        assert_eq!(
+            (read.num_calls(), update.num_calls(), stale.num_calls()),
+            (1, 1, 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn versioned_read_rejects_missing_etag() {
+        let read = mock!(aws_sdk_s3::Client::get_object)
+            .match_requests(|input| input.key() == Some("unversioned"))
+            .then_output(|| {
+                GetObjectOutput::builder()
+                    .body(ByteStream::from_static(b"bytes"))
+                    .build()
+            });
+        let client = mock_client!(aws_sdk_s3, &[&read]);
+        let store = S3Storage::new(client, "bucket").with_strict_cas(StrictCas::AwsS3);
+
+        assert!(store.get_versioned("unversioned").await.is_err());
+        assert_eq!(read.num_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn conditional_conflicts_are_only_409_or_412() {
+        let create_conflict = mock!(aws_sdk_s3::Client::put_object)
+            .match_requests(|input| {
+                input.key() == Some("existing") && input.if_none_match() == Some("*")
+            })
+            .then_http_response(|| error_response(412, "PreconditionFailed"));
+        let update_conflict = mock!(aws_sdk_s3::Client::put_object)
+            .match_requests(|input| {
+                input.key() == Some("racing") && input.if_match() == Some("\"v1\"")
+            })
+            .then_http_response(|| error_response(409, "ConditionalRequestConflict"));
+        let client = mock_client!(aws_sdk_s3, &[&create_conflict, &update_conflict]);
+        let store = S3Storage::new(client, "bucket").with_strict_cas(StrictCas::AwsS3);
+
+        assert!(
+            !store
+                .put_if_absent("existing", b"must-not-overwrite")
+                .await
+                .unwrap()
+                .success
+        );
+        assert!(
+            !store
+                .put_if_match("racing", b"new", "\"v1\"")
+                .await
+                .unwrap()
+                .success
+        );
+        assert_eq!(
+            (create_conflict.num_calls(), update_conflict.num_calls()),
+            (1, 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_409_and_412_are_errors() {
+        let unknown_409 = mock!(aws_sdk_s3::Client::put_object)
+            .match_requests(|input| input.key() == Some("unknown-409"))
+            .then_http_response(|| error_response(409, "OperationAborted"));
+        let unknown_412 = mock!(aws_sdk_s3::Client::put_object)
+            .match_requests(|input| input.key() == Some("unknown-412"))
+            .then_http_response(|| error_response(412, "AccessDenied"));
+        let client = mock_client!(aws_sdk_s3, &[&unknown_409, &unknown_412]);
+        let store = S3Storage::new(client, "bucket").with_strict_cas(StrictCas::AwsS3);
+
+        assert!(store.put_if_absent("unknown-409", b"data").await.is_err());
+        assert!(store
+            .put_if_match("unknown-412", b"data", "\"v1\"")
+            .await
+            .is_err());
+        assert_eq!((unknown_409.num_calls(), unknown_412.num_calls()), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn only_object_missing_errors_return_none() {
+        let no_key = mock!(aws_sdk_s3::Client::get_object)
+            .match_requests(|input| input.key() == Some("no-key"))
+            .then_http_response(|| error_response(404, "NoSuchKey"));
+        let not_found = mock!(aws_sdk_s3::Client::get_object)
+            .match_requests(|input| input.key() == Some("not-found"))
+            .then_http_response(|| error_response(404, "NotFound"));
+        let no_bucket = mock!(aws_sdk_s3::Client::get_object)
+            .match_requests(|input| input.key() == Some("no-bucket"))
+            .then_http_response(|| error_response(404, "NoSuchBucket"));
+        let unknown = mock!(aws_sdk_s3::Client::get_object)
+            .match_requests(|input| input.key() == Some("unknown"))
+            .then_http_response(|| error_response(404, "Mystery"));
+        let server_error = mock!(aws_sdk_s3::Client::get_object)
+            .match_requests(|input| input.key() == Some("server-error"))
+            .then_http_response(|| error_response(500, "NoSuchKey"));
+        let client = mock_client!(
+            aws_sdk_s3,
+            &[&no_key, &not_found, &no_bucket, &unknown, &server_error]
+        );
+        let store = S3Storage::new(client, "bucket").with_max_retries(1);
+
+        assert!(store.get("no-key").await.unwrap().is_none());
+        assert!(store.get("not-found").await.unwrap().is_none());
+        assert!(store.get("no-bucket").await.is_err());
+        assert!(store.get("unknown").await.is_err());
+        assert!(store.get("server-error").await.is_err());
+        assert_eq!(server_error.num_calls(), 3);
+        assert_eq!(
+            (
+                no_key.num_calls(),
+                not_found.num_calls(),
+                no_bucket.num_calls(),
+                unknown.num_calls()
+            ),
+            (1, 1, 1, 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn unsupported_conditions_fail_without_head_or_fallback_put() {
+        let conditional = mock!(aws_sdk_s3::Client::put_object)
+            .match_requests(|input| {
+                input.key() == Some("unsupported") && input.if_none_match() == Some("*")
+            })
+            .then_http_response(|| error_response(501, "NotImplemented"));
+        let head = mock!(aws_sdk_s3::Client::head_object)
+            .match_requests(|input| input.key() == Some("unsupported"))
+            .then_http_response(|| error_response(404, "NoSuchKey"));
+        let fallback = mock!(aws_sdk_s3::Client::put_object)
+            .match_requests(|input| {
+                input.key() == Some("unsupported")
+                    && input.if_none_match().is_none()
+                    && input.if_match().is_none()
+            })
+            .then_output(|| PutObjectOutput::builder().e_tag("\"unsafe\"").build());
+        let client = mock_client!(aws_sdk_s3, &[&conditional, &head, &fallback]);
+        let store = S3Storage::new(client, "bucket").with_strict_cas(StrictCas::AwsS3);
+
+        assert!(store.put_if_absent("unsupported", b"data").await.is_err());
+        assert_eq!(conditional.num_calls(), 1);
+        assert_eq!(head.num_calls(), 0);
+        assert_eq!(fallback.num_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn ambiguous_conditional_error_is_not_retried_or_downgraded() {
+        let ambiguous = mock!(aws_sdk_s3::Client::put_object)
+            .match_requests(|input| {
+                input.key() == Some("ambiguous") && input.if_match() == Some("\"v1\"")
+            })
+            .then_http_response(|| error_response(500, "InternalError"));
+        let client = mock_client!(aws_sdk_s3, &[&ambiguous]);
+        let store = S3Storage::new(client, "bucket")
+            .with_max_retries(9)
+            .with_strict_cas(StrictCas::AwsS3);
+
+        assert!(store
+            .put_if_match("ambiguous", b"new", "\"v1\"")
+            .await
+            .is_err());
+        assert_eq!(ambiguous.num_calls(), 1);
     }
 
     // Object-safety + Send+Sync check.

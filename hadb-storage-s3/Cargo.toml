@@ -22,3 +22,6 @@ aws-smithy-types = "1"
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
 uuid = { workspace = true }
+aws-sdk-s3 = { version = "1", features = ["test-util"] }
+aws-smithy-mocks = "0.3"
+aws-smithy-runtime-api = "1"

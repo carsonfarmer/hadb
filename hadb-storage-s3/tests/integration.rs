@@ -16,7 +16,7 @@ use std::env;
 use std::sync::Arc;
 
 use hadb_storage::StorageBackend;
-use hadb_storage_s3::S3Storage;
+use hadb_storage_s3::{S3Storage, StrictCas};
 
 /// Returns `None` if integration tests should be skipped.
 async fn storage() -> Option<(S3Storage, String)> {
@@ -27,6 +27,10 @@ async fn storage() -> Option<(S3Storage, String)> {
         .await
         .expect("construct S3Storage")
         .with_prefix(&unique);
+    let store = match endpoint {
+        None => store.with_strict_cas(StrictCas::AwsS3),
+        Some(_) => store,
+    };
     Some((store, unique))
 }
 
@@ -99,6 +103,10 @@ async fn exists_reflects_presence() {
 
 #[tokio::test]
 async fn put_if_absent_first_wins() {
+    if env::var("CINCH_S3_TEST_ENDPOINT").is_ok() {
+        eprintln!("custom endpoints are not selected for strict CAS; skipping");
+        return;
+    }
     let (s, _prefix) = skip_without_s3!();
     let first = s.put_if_absent("lease", b"node-a").await.unwrap();
     assert!(first.success);
@@ -114,6 +122,10 @@ async fn put_if_absent_first_wins() {
 
 #[tokio::test]
 async fn put_if_match_rejects_stale_etag() {
+    if env::var("CINCH_S3_TEST_ENDPOINT").is_ok() {
+        eprintln!("custom endpoints are not selected for strict CAS; skipping");
+        return;
+    }
     let (s, _prefix) = skip_without_s3!();
     let a = s.put_if_absent("k", b"v1").await.unwrap();
     let Some(e1) = a.etag else {

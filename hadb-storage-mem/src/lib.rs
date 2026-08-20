@@ -18,7 +18,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use tokio::sync::Mutex;
 
-use hadb_storage::{CasResult, StorageBackend};
+use hadb_storage::{CasResult, StorageBackend, VersionedObject};
 
 /// In-memory blob store. Cheap to clone via `Arc`.
 #[derive(Default)]
@@ -49,6 +49,18 @@ impl StorageBackend for MemStorage {
             .await
             .get(key)
             .map(|(bytes, _)| bytes.clone()))
+    }
+
+    async fn get_versioned(&self, key: &str) -> Result<Option<VersionedObject>> {
+        Ok(self
+            .entries
+            .lock()
+            .await
+            .get(key)
+            .map(|(bytes, version)| VersionedObject {
+                bytes: bytes.clone(),
+                version: version.clone(),
+            }))
     }
 
     async fn put(&self, key: &str, data: &[u8]) -> Result<()> {
@@ -152,6 +164,7 @@ mod tests {
     async fn get_missing_returns_none() {
         let s = MemStorage::new();
         assert!(s.get("nope").await.unwrap().is_none());
+        assert!(s.get_versioned("nope").await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -219,6 +232,9 @@ mod tests {
         let s = MemStorage::new();
         let a = s.put_if_absent("k", b"v1").await.unwrap();
         let e1 = a.etag.unwrap();
+        let read = s.get_versioned("k").await.unwrap().unwrap();
+        assert_eq!(read.bytes, b"v1");
+        assert_eq!(read.version, e1);
 
         let b = s.put_if_match("k", b"v2", &e1).await.unwrap();
         assert!(b.success);

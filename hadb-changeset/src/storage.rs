@@ -603,6 +603,10 @@ mod tests {
             self.0.get(key).await
         }
 
+        async fn get_versioned(&self, key: &str) -> Result<Option<hadb_storage::VersionedObject>> {
+            self.0.get_versioned(key).await
+        }
+
         async fn put(&self, key: &str, data: &[u8]) -> Result<()> {
             self.0.put(key, data).await
         }
@@ -662,6 +666,10 @@ mod tests {
     impl<'a> StorageBackend for AfterBlindStore<'a> {
         async fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
             self.0.get(key).await
+        }
+
+        async fn get_versioned(&self, key: &str) -> Result<Option<hadb_storage::VersionedObject>> {
+            self.0.get_versioned(key).await
         }
 
         async fn put(&self, key: &str, data: &[u8]) -> Result<()> {

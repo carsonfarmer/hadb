@@ -44,7 +44,7 @@ use reqwest::{RequestBuilder, StatusCode};
 use serde::Deserialize;
 
 use hadb_lease::FenceSource;
-use hadb_storage::{CasResult, StorageBackend};
+use hadb_storage::{CasResult, StorageBackend, VersionedObject};
 
 fn validate_exact_range_len(url: &str, range: &str, actual: usize, expected: u32) -> Result<()> {
     if actual != expected as usize {
@@ -368,6 +368,12 @@ impl StorageBackend for CinchHttpStorage {
                 }
             }
         }
+    }
+
+    async fn get_versioned(&self, _key: &str) -> Result<Option<VersionedObject>> {
+        Err(anyhow!(
+            "cinch protocol does not provide a version with object GET"
+        ))
     }
 
     async fn put(&self, key: &str, data: &[u8]) -> Result<()> {

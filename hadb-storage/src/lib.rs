@@ -28,4 +28,4 @@
 
 pub mod storage;
 
-pub use storage::{CasResult, StorageBackend};
+pub use storage::{CasResult, StorageBackend, VersionedObject};

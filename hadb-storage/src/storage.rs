@@ -16,6 +16,13 @@ pub struct CasResult {
     pub etag: Option<String>,
 }
 
+/// Bytes and their opaque backend version from one atomic read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionedObject {
+    pub bytes: Vec<u8>,
+    pub version: String,
+}
+
 /// Byte-level blob-storage trait.
 ///
 /// This is the minimum turbolite, walrust, and hadb need from a backend.
@@ -41,6 +48,12 @@ pub trait StorageBackend: Send + Sync {
 
     /// Fetch an object by key. Returns `Ok(None)` if the key doesn't exist.
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>>;
+
+    /// Fetch bytes and the exact version used by a later `put_if_match`.
+    ///
+    /// Absence is `Ok(None)`. Backends without a sound versioned-read/CAS
+    /// boundary must return an error instead of synthesizing a version.
+    async fn get_versioned(&self, key: &str) -> Result<Option<VersionedObject>>;
 
     /// Write an object. Overwrites if the key exists.
     async fn put(&self, key: &str, data: &[u8]) -> Result<()>;
