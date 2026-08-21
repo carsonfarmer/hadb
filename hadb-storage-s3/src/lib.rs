@@ -8,7 +8,7 @@
 //! `put_if_absent` uses `If-None-Match: *`; `put_if_match` uses `If-Match: <etag>`.
 //! Provider-confirmed 409 and 412 responses are reported as CAS conflicts.
 //! Unsupported conditions and ambiguous failures fail closed.
-//! Strict CAS is disabled until the operator selects [`StrictCas::AwsS3`].
+//! Strict CAS is disabled until the operator selects a [`StrictCas`] capability.
 //!
 //! # Retries
 //!
@@ -56,10 +56,14 @@ pub const DEFAULT_MAX_RETRIES: u32 = 3;
 
 /// A provider whose strict conditional-write semantics the operator asserts.
 ///
-/// Selection does not inspect the endpoint. Use `AwsS3` only for AWS S3.
+/// Selection does not inspect the endpoint. The caller must prove its provider
+/// before selecting a capability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StrictCas {
+    /// AWS S3.
     AwsS3,
+    /// An S3-compatible provider that passed strict-CAS conformance tests.
+    ConformantS3Compatible,
 }
 
 /// S3-compatible storage backend.
@@ -191,9 +195,9 @@ impl S3Storage {
 
     fn require_strict_cas(&self) -> Result<()> {
         match self.strict_cas {
-            Some(StrictCas::AwsS3) => Ok(()),
+            Some(StrictCas::AwsS3 | StrictCas::ConformantS3Compatible) => Ok(()),
             None => Err(anyhow!(
-                "strict CAS is disabled; verify AWS S3 and select StrictCas::AwsS3"
+                "strict CAS is disabled; prove the provider and select a StrictCas capability"
             )),
         }
     }
@@ -628,6 +632,21 @@ mod tests {
     }
 
     #[test]
+    fn strict_cas_requires_an_explicit_capability() {
+        let disabled = S3Storage::new(dummy_client(), "b");
+        assert!(disabled.require_strict_cas().is_err());
+        assert!(disabled
+            .clone()
+            .with_strict_cas(StrictCas::AwsS3)
+            .require_strict_cas()
+            .is_ok());
+        assert!(disabled
+            .with_strict_cas(StrictCas::ConformantS3Compatible)
+            .require_strict_cas()
+            .is_ok());
+    }
+
+    #[test]
     fn with_prefix_normalizes_trailing_slash() {
         let a = S3Storage::new(dummy_client(), "b").with_prefix("foo");
         assert_eq!(a.prefix(), "foo/");
@@ -933,22 +952,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ambiguous_conditional_error_is_not_retried_or_downgraded() {
+    async fn ambiguous_conditional_error_fails_closed_and_can_be_confirmed() {
         let ambiguous = mock!(aws_sdk_s3::Client::put_object)
             .match_requests(|input| {
                 input.key() == Some("ambiguous") && input.if_match() == Some("\"v1\"")
             })
             .then_http_response(|| error_response(500, "InternalError"));
-        let client = mock_client!(aws_sdk_s3, &[&ambiguous]);
+        let confirm = mock!(aws_sdk_s3::Client::get_object)
+            .match_requests(|input| input.key() == Some("ambiguous"))
+            .then_output(|| {
+                GetObjectOutput::builder()
+                    .body(ByteStream::from_static(b"new"))
+                    .e_tag("\"v2\"")
+                    .build()
+            });
+        let client = mock_client!(aws_sdk_s3, &[&ambiguous, &confirm]);
         let store = S3Storage::new(client, "bucket")
             .with_max_retries(9)
-            .with_strict_cas(StrictCas::AwsS3);
+            .with_strict_cas(StrictCas::ConformantS3Compatible);
 
         assert!(store
             .put_if_match("ambiguous", b"new", "\"v1\"")
             .await
             .is_err());
         assert_eq!(ambiguous.num_calls(), 1);
+        let current = store.get_versioned("ambiguous").await.unwrap().unwrap();
+        assert_eq!(current.bytes, b"new");
+        assert_eq!(current.version, "\"v2\"");
+        assert_eq!(confirm.num_calls(), 1);
     }
 
     // Object-safety + Send+Sync check.
